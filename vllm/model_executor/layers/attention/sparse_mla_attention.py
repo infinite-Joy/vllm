@@ -17,6 +17,7 @@ from vllm.v1.attention.backend import (
     is_quantized_kv_cache,
 )
 from vllm.v1.attention.backends.fa_utils import get_flash_attn_version
+from vllm.v1.worker.workspace import current_workspace_manager
 from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
     flash_attn_varlen_func,
 )
@@ -226,8 +227,22 @@ class SparseMLACommonImpl(SparseMLAAttentionImpl[T], Generic[T]):
         )
 
         self.dcp_world_size: int = -1
+        vllm_config = get_current_vllm_config()
         self.cp_kv_cache_interleave_size: int = (
-            get_current_vllm_config().parallel_config.cp_kv_cache_interleave_size
+            vllm_config.parallel_config.cp_kv_cache_interleave_size
+        )
+
+        # Pre-allocate buffers for _gather_and_decompress_all to avoid
+        # per-call CUDA allocations in the forward_mha hot path.
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        cache_head_size = kv_lora_rank + qk_rope_head_dim
+        (self._gather_workspace,) = (
+            current_workspace_manager().get_simultaneous(
+                ((max_tokens, cache_head_size), torch.bfloat16),
+            )
+        )
+        self._token_to_seq_buffer = torch.empty(
+            max_tokens, dtype=torch.int32, device=self._gather_workspace.device
         )
 
     def _concat_k_nope_k_pe(
@@ -259,16 +274,12 @@ class SparseMLACommonImpl(SparseMLAAttentionImpl[T], Generic[T]):
         head_size = kv_c_and_k_pe_cache.shape[-1]
         num_reqs = seq_lens_t.shape[0]
 
-        workspace = torch.empty(
-            total_tokens,
-            head_size,
-            dtype=kv_c_and_k_pe_cache.dtype,
-            device=device,
-        )
-        token_to_seq = torch.repeat_interleave(
-            torch.arange(num_reqs, dtype=torch.int32, device=device),
-            seq_lens_t,
-        )
+        workspace = self._gather_workspace[:total_tokens, :head_size]
+
+        # Build token_to_seq mapping into the pre-allocated buffer.
+        token_to_seq = self._token_to_seq_buffer[:total_tokens]
+        seq_indices = torch.arange(num_reqs, dtype=torch.int32, device=device)
+        token_to_seq.copy_(torch.repeat_interleave(seq_indices, seq_lens_t))
 
         ops.gather_and_maybe_dequant_cache(
             src_cache=kv_c_and_k_pe_cache,
